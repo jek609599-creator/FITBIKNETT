@@ -9,6 +9,11 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("FITBIK_DB", ROOT / "fitbiknett.sqlite3"))
 SECURE = os.environ.get("FITBIK_SECURE_COOKIE") == "1"
+DATABASE_URL = os.environ.get("DATABASE_URL")
+INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
+if DATABASE_URL:
+    import pg_backend
+    INTEGRITY_ERRORS += (pg_backend.psycopg.IntegrityError,)
 LEVELS = [0,101,251,501,751,1251,1751,2251,2751,3251,4301,5401,6501,7601,8701,10001,13001,16001,20001,25001]
 ELO = {1:[(100,50)],3:[(100,50),(75,30),(50,15)],5:[(100,100),(90,90),(70,60),(50,50),(20,25)],10:[(100,500),(100,450),(100,400),(100,350),(100,250),(95,200),(80,200),(50,100),(25,50),(5,20)]}
 CLIENTS = ["Steam","MRX","KRX","Void","DD.CFF","SASH","SQClient","Zyro","TClient V3+","Rockstar","Orion"]
@@ -28,6 +33,7 @@ class Problem(Exception):
     def __init__(self,msg,status=400): self.msg,self.status=msg,status
 
 def db():
+    if DATABASE_URL: return pg_backend.Connection(DATABASE_URL)
     c=sqlite3.connect(DB,timeout=10,isolation_level=None)
     c.row_factory=sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
@@ -35,6 +41,9 @@ def db():
 
 def init():
     with closing(db()) as c:
+        if DATABASE_URL:
+            c.init(SCHEMA)
+            return
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
 
@@ -58,8 +67,13 @@ def settings(d, with_rounds=True):
     if type(n)!=int or n not in ELO: raise Problem("Некорректный формат")
     return m,c,k,n
 
+def cleanup(c):
+    now=int(time.time())
+    c.execute("DELETE FROM queue WHERE created<?",(now-900,))
+    c.execute("UPDATE matches SET status='cancelled', ended=? WHERE (status='found' AND created<?) OR (status='accepted' AND created<?)",(now,now-120,now-7200))
+
 def active(c,p):
-    return c.execute("SELECT * FROM matches WHERE (p1=? OR p2=?) AND status IN ('found','accepted') ORDER BY id DESC LIMIT 1",(p,p)).fetchone()
+    return c.execute("SELECT * FROM matches WHERE (p1=? OR p2=?) AND ((status='found' AND created>=?) OR (status='accepted' AND created>=?)) ORDER BY id DESC LIMIT 1",(p,p,int(time.time())-120,int(time.time())-7200)).fetchone()
 
 def status(c,p):
     m=active(c,p)
@@ -68,7 +82,7 @@ def status(c,p):
         j=3-i
         opponent=c.execute("SELECT nickname FROM players WHERE id=?",(m[f"p{j}"],)).fetchone()[0]
         return {"phase":m["status"],"match":{"id":m["id"],"settings":{k:m[k] for k in ("map","client","kit","rounds")},"opponent":opponent,"accepted":bool(m[f"a{i}"]),"otherAccepted":bool(m[f"a{j}"]),"submitted":bool(m[f"r{i}"]),"otherSubmitted":bool(m[f"r{j}"]),"cancelRequested":bool(m[f"c{i}"]),"otherCancelRequested":bool(m[f"c{j}"]),"conflict":bool(m["r1"] and m["r2"] and m["r1"]!=m["r2"])}}
-    q=c.execute("SELECT * FROM queue WHERE player=?",(p,)).fetchone()
+    q=c.execute("SELECT * FROM queue WHERE player=? AND created>=?",(p,int(time.time())-900)).fetchone()
     if q: return {"phase":"searching","started":q["created"]*1000,"match":{"settings":{k:q[k] for k in ("map","client","kit","rounds")}}}
     return {"phase":"idle","match":None}
 
@@ -121,7 +135,9 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(d,dict): raise ValueError()
                 except (ValueError,TypeError): raise Problem("Некорректный запрос")
             with closing(db()) as c:
-                c.execute("BEGIN IMMEDIATE" if method=="POST" else "BEGIN")
+                write = method=="POST" and path!="/api/ladder"
+                c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                if write: cleanup(c)
                 cookies=SimpleCookie(self.headers.get("Cookie",""))
                 token=cookies["fitbik"].value if "fitbik" in cookies else ""
                 row=c.execute("SELECT player FROM sessions WHERE token=? AND expires>?",(digest(token),int(time.time()))).fetchone()
@@ -136,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not isinstance(nick,str) or not 1<=len(nick.strip())<=20 or any(ord(x)<32 for x in nick): raise Problem("Ник: 1–20 символов")
                         salt=secrets.token_hex(16)
                         try: p=c.execute("INSERT INTO players(login,nickname,salt,password,created) VALUES(?,?,?,?,?)",(login,nick.strip(),salt,password_hash(pw,salt),int(time.time()))).lastrowid
-                        except sqlite3.IntegrityError: raise Problem("Логин уже занят",409)
+                        except INTEGRITY_ERRORS: raise Problem("Логин уже занят",409)
                     else:
                         u=c.execute("SELECT * FROM players WHERE login=?",(login,)).fetchone()
                         check=password_hash(pw,u["salt"] if u else "0"*32)
@@ -204,9 +220,10 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(result,cookie=cookie)
         except Problem as e: self.respond({"error":e.msg},e.status)
         except Exception as e:
-            print("Server error:",repr(e),flush=True);self.respond({"error":"Внутренняя ошибка сервера"},500)
+            print("Server error:",type(e).__name__,flush=True);self.respond({"error":"Внутренняя ошибка сервера"},500)
 
 if __name__=="__main__":
     ap=argparse.ArgumentParser();ap.add_argument("--host",default="127.0.0.1");ap.add_argument("--port",default=8000,type=int);args=ap.parse_args()
     init();print(f"FITBIKNETT: http://{args.host}:{args.port}",flush=True)
     ThreadingHTTPServer((args.host,args.port),Handler).serve_forever()
+
