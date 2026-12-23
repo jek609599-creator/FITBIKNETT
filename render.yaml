@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: fitbiknett
+    runtime: python
+    region: frankfurt
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn webapp:app --workers 1 --threads 4 --timeout 40 --bind 0.0.0.0:$PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: FITBIK_SECURE_COOKIE
+        value: "1"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: fitbiknett-db
+          property: connectionString
+
+databases:
+  - name: fitbiknett-db
+    databaseName: fitbiknett
+    region: frankfurt
+    plan: free
+    ipAllowList: []
